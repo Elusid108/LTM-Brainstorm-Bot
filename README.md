@@ -1,53 +1,21 @@
 # LTM Brainstorm
+> A local-first AI brainstorming assistant featuring continuous Long-Term Memory, persona management, and complete data privacy via on-device LLM integration.
 
-A local-first Electron application serving as the core engine for an always-on, JARVIS-style AI brainstorming assistant with **Long-Term Memory (LTM)**. Ingest, semantically connect, and rapidly recall technical ideas across software development, hardware prototyping, robotics R&D, and 3D printing projects.
+## Overview
+LTM Brainstorm is a desktop application designed to solve the context-loss problem inherent in standard LLM sessions. It acts as a continuous, privacy-first conversational agent that remembers past interactions, ideas, and facts. Under the hood, the application captures user inputs and assistant responses, automatically generating vector embeddings using local transformer models. These embeddings are stored in a specialized SQLite vector database, allowing the system to perform semantic similarity searches and dynamically inject relevant historical context into the prompt via Retrieval-Augmented Generation (RAG). All processing, from embedding to inference, occurs entirely on-device to ensure maximum data security.
 
-## Tech Stack
+## Key Features
+* **Long-Term Contextual Memory:** Automatically embeds and stores conversation history, retrieving semantically relevant past interactions to inform current responses.
+* **Dynamic Persona & Settings Management:** Allows users to switch between customized AI personas, adjusting context windows, memory isolation, and deep-thinking modes within a dedicated interface.
+* **Fully Local RAG Architecture:** Combines local Ollama inference with on-device vectorization via `sqlite-vec` and `@xenova/transformers`, guaranteeing zero cloud dependency.
 
-- **Frontend**: Vanilla HTML/CSS/JS — terminal-inspired minimalist interface
-- **Backend**: Node.js (Electron main process)
-- **Database**: SQLite3 + sqlite-vec extension (vector storage)
-- **LLM**: node-llama-cpp (local .gguf Gemma model)
-- **Embeddings**: @xenova/transformers (all-MiniLM-L6-v2, 384-dim vectors)
+## Technical Architecture
+* **Frontend/UI:** Vanilla JavaScript, HTML5, CSS3, Electron Renderer Process
+* **Backend/Logic:** Node.js (Electron Main Process), `@xenova/transformers`, local Ollama API
+* **Infrastructure/Hardware:** SQLite3 with `sqlite-vec` extension, local GPU/VRAM hardware metrics
 
-## Project Structure
-
-```
-LTM Brainstorm/
-├── main.cjs              # Electron main process, IPC handlers
-├── preload.cjs           # IPC bridge for renderer
-├── index.html            # App shell
-├── styles.css            # Terminal-inspired UI
-├── renderer.js           # Frontend logic
-├── src/
-│   ├── database.cjs      # SQLite + sqlite-vec, brainstorms + vec_brainstorms
-│   ├── embeddings.js     # Xenova transformers (all-MiniLM-L6-v2)
-│   └── llm.cjs           # node-llama-cpp RAG session + streaming
-└── package.json
-```
-
-## Setup
-
-```bash
-npm install
-npm start
-```
-
-## Model Path
-
-**You need to provide the local path to your .gguf Gemma model.** When you first click **Chat**, the app will prompt you for the path. Example:
-
-- `C:\Users\You\models\gemma-2b-it-Q4_K_M.gguf`
-- Or any compatible instruct-tuned .gguf model
-
-## Usage
-
-1. **Ingest** — Type a thought or technical note and click **Ingest** (or press Enter). The text is embedded and stored in SQLite with its vector.
-2. **Chat** — Ask a question. The app retrieves the top 5 semantically similar past brainstorms, passes them as context to the LLM, and streams the response.
-
-## Database
-
-- **brainstorms**: `id`, `text`, `project_tags`, `created_at`
-- **vec_brainstorms**: vec0 virtual table with 384-dim cosine-distance vectors
-
-Data is stored in `%APPDATA%/ltm-brainstorm/ltm-brainstorm.db` (Windows).
+## Setup & Deployment
+1. Install project dependencies using `npm install`.
+2. Ensure Ollama is installed and running locally on port 11434 with your preferred `.gguf` models downloaded.
+3. Run the application in development mode with `npm start`.
+4. Build the executable for production deployment using `npm run dist`.
