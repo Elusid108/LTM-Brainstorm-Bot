@@ -15,7 +15,6 @@ let modelPath = null;
 let currentBase64Image = null;
 let pendingBuffer = '';
 let isInitialLoading = false;
-let chatHistory = [];
 
 function getCurrentPersonaName() {
   const personaSelect = document.getElementById('persona-select');
@@ -47,44 +46,147 @@ function updateStatusBar(personaName, modelName) {
   if (modelLabel) modelLabel.textContent = 'Model: ' + (modelName || 'None');
 }
 
-const DELIM_OPEN = '\u0001\u0002\u0003OPEN';
-const DELIM_CLOSE = '\u0001\u0002\u0003CLOSE';
+/**
+ * Renders dialogue/action text.
+ *
+ * Roleplay convention: *action* blocks get their own italic "action" bubble. But models also
+ * use asterisks for emphasis ("a deep *red*", markdown "**circle**"), which used to split
+ * sentences into fragment bubbles. So:
+ *   - **bold** is always inline emphasis
+ *   - *text* is an action only if it is the whole paragraph or has 3+ words;
+ *     shorter *word* / *two words* is inline italic emphasis inside the dialogue bubble
+ * Everything is rendered with DOM text nodes (never innerHTML).
+ */
+const ACTION_MIN_WORDS = 3;
 
-function escapeHtml(text) {
-  if (typeof text !== 'string') return '';
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function tokenizeDialogue(text) {
+  const tokens = [];
+  const re = /\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+  const whole = (text || '').trim();
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) tokens.push({ type: 'text', value: text.slice(last, m.index) });
+    if (m[1] !== undefined) {
+      tokens.push({ type: 'strong', value: m[1] });
+    } else {
+      const inner = m[2].trim();
+      const words = inner.split(/\s+/).filter(Boolean).length;
+      const isWholeParagraph = m[0].trim() === whole;
+      tokens.push(words >= ACTION_MIN_WORDS || isWholeParagraph
+        ? { type: 'action', value: m[0].trim() }
+        : { type: 'em', value: m[2] });
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) tokens.push({ type: 'text', value: text.slice(last) });
+  return tokens;
 }
 
-function processThinkTags(text) {
-  const open = text.split('<think>').join(DELIM_OPEN);
-  const closed = open.split('</think>').join(DELIM_CLOSE);
-  const escaped = escapeHtml(closed);
-  return escaped
-    .split(DELIM_OPEN).join('<details class="thought-block"><summary>Thinking Process...</summary>')
-    .split(DELIM_CLOSE).join('</details>');
+/** Appends one dialogue bubble from inline runs (text / em / strong). */
+function appendDialogueBubble(runs) {
+  if (!runs.length) return;
+  // Tidy edges: drop a leading speaker label ("Cedar: ") and wrapping quotes.
+  const first = runs[0];
+  const lastRun = runs[runs.length - 1];
+  if (first.type === 'text') {
+    first.value = first.value.replace(/^\s*[A-Z][\w.'-]*(?:\s[A-Z][\w.'-]*){0,2}:\s+/, '').replace(/^\s*"/, '');
+  }
+  if (lastRun.type === 'text') lastRun.value = lastRun.value.replace(/"\s*$/, '');
+  if (!runs.some((r) => r.value.trim())) return;
+
+  const bubble = appendLine('', 'assistant');
+  const contentEl = bubble.querySelector('.bubble-content');
+  runs.forEach((r, i) => {
+    let value = r.value;
+    if (i === 0) value = value.replace(/^\s+/, '');
+    if (i === runs.length - 1) value = value.replace(/\s+$/, '');
+    if (r.type === 'text') {
+      contentEl.appendChild(document.createTextNode(value));
+    } else {
+      const el = document.createElement(r.type === 'strong' ? 'strong' : 'em');
+      el.textContent = value;
+      contentEl.appendChild(el);
+    }
+  });
+}
+
+function renderDialogue(text) {
+  let runs = [];
+  for (const token of tokenizeDialogue(text || '')) {
+    if (token.type === 'action') {
+      appendDialogueBubble(runs);
+      runs = [];
+      appendLine(token.value, 'assistant', true);
+    } else {
+      runs.push(token);
+    }
+  }
+  appendDialogueBubble(runs);
+}
+
+/** Appends a collapsible "Thinking Process" block (content rendered as text). */
+function appendThought(text) {
+  const thought = (text || '').trim();
+  if (!thought) return;
+  const details = document.createElement('details');
+  details.className = 'thought-block';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Thinking Process...';
+  const body = document.createElement('div');
+  body.style.whiteSpace = 'pre-wrap';
+  body.textContent = thought;
+  details.appendChild(summary);
+  details.appendChild(body);
+  const bubble = appendLine('', 'assistant');
+  bubble.querySelector('.bubble-content').appendChild(details);
 }
 
 /**
- * Parses a single paragraph into bubbles: splits by *action* blocks (preserving asterisks).
- * Action blocks get italic styling; dialogue gets character-name stripping.
- * Supports <think>/</think> tags: replaced with collapsible thought-block, content escaped for XSS.
+ * Parses one paragraph: <think>...</think> blocks become collapsible thought bubbles,
+ * everything else is rendered as dialogue/actions.
  */
 function processParagraph(text) {
-  const processed = processThinkTags(text);
-  const hasThoughtBlocks = processed.includes('thought-block');
-  const subParts = processed.split(/(\*[^*]+\*)/g).filter(part => part.trim() !== '');
-  subParts.forEach(part => {
-    let trimmedPart = part.trim();
-    if (!trimmedPart) return;
-    if (trimmedPart.startsWith('*') && trimmedPart.endsWith('*')) {
-      appendLine(trimmedPart, 'assistant', true, hasThoughtBlocks);
-    } else {
-      trimmedPart = trimmedPart.replace(/^[a-z\s.-]+:\s*/i, '').replace(/^"|"$/g, '').trim();
-      if (trimmedPart) {
-        appendLine(trimmedPart, 'assistant', false, hasThoughtBlocks);
-      }
+  const thinkRe = /<think>([\s\S]*?)(?:<\/think>|$)/g;
+  let last = 0;
+  let m;
+  while ((m = thinkRe.exec(text))) {
+    renderDialogue(text.slice(last, m.index));
+    appendThought(m[1]);
+    last = thinkRe.lastIndex;
+  }
+  renderDialogue(text.slice(last));
+}
+
+/**
+ * Splits text into complete paragraphs on blank lines, without splitting inside an
+ * unclosed <think> block (reasoning often spans several paragraphs).
+ * Returns { parts, rest } where rest is the incomplete tail.
+ */
+function splitParagraphs(buffer) {
+  const parts = [];
+  let start = 0;
+  let searchFrom = 0;
+  while (true) {
+    const idx = buffer.indexOf('\n\n', searchFrom);
+    if (idx === -1) break;
+    const segment = buffer.slice(start, idx);
+    const opens = segment.split('<think>').length - 1;
+    const closes = segment.split('</think>').length - 1;
+    if (opens > closes) {
+      searchFrom = idx + 2;
+      continue;
     }
-  });
+    parts.push(segment);
+    start = idx + 2;
+    searchFrom = start;
+  }
+  return { parts, rest: buffer.slice(start) };
+}
+
+function renderAssistantMessage(text) {
+  const { parts, rest } = splitParagraphs(text || '');
+  [...parts, rest].forEach((p) => { if (p.trim()) processParagraph(p.trim()); });
 }
 
 // Block-style stream parsing: accumulate chunks, emit on \n\n
@@ -98,9 +200,9 @@ window.ltm.onStreamChunk((chunk) => {
   }
   pendingBuffer += chunk;
   if (pendingBuffer.includes('\n\n')) {
-    const parts = pendingBuffer.split('\n\n');
-    pendingBuffer = parts.pop();
-    parts.forEach((p) => processParagraph(p.trim()));
+    const { parts, rest } = splitParagraphs(pendingBuffer);
+    pendingBuffer = rest;
+    parts.forEach((p) => { if (p.trim()) processParagraph(p.trim()); });
   }
   output.scrollTop = output.scrollHeight;
 });
@@ -113,9 +215,6 @@ window.ltm.onStreamDone((finalText) => {
     processParagraph(pendingBuffer.trim());
   }
   pendingBuffer = '';
-  if (finalText) {
-    chatHistory.push({ role: 'assistant', content: finalText });
-  }
   setStatus('Idle');
   btnChat.classList.remove('btn-processing');
   btnChat.textContent = 'SEND';
@@ -175,11 +274,20 @@ async function initRagSession() {
   }
 }
 
-function checkVisionCapability(modelName) {
+/**
+ * Shows/hides the image button and caps the context slider using the capabilities
+ * Ollama reports for the model (not its name).
+ */
+async function checkVisionCapability(modelName) {
   const uploadBtn = document.getElementById('upload-img-btn');
   if (!uploadBtn) return;
-  const filename = (modelName || '').toLowerCase();
-  const isVision = filename.includes('vl') || filename.includes('vision');
+  let info = { capabilities: [], contextLength: null };
+  try {
+    info = await window.ltm.getModelInfo(modelName) || info;
+  } catch (e) {
+    console.warn('[Renderer] getModelInfo failed:', e);
+  }
+  const isVision = (info.capabilities || []).includes('vision');
   if (isVision) {
     uploadBtn.removeAttribute('disabled');
     uploadBtn.style.display = '';
@@ -193,6 +301,38 @@ function checkVisionCapability(modelName) {
     }
     if (uploadBtn.textContent === '📷 Image Added') uploadBtn.textContent = '📷 Add Image';
   }
+
+  const ctxSlider = document.getElementById('context-slider');
+  const ctxVal = document.getElementById('context-value');
+  if (ctxSlider) {
+    const maxCtx = info.contextLength ? Math.min(info.contextLength, 32768) : 32768;
+    ctxSlider.max = String(maxCtx);
+    if (parseInt(ctxSlider.value, 10) > maxCtx) ctxSlider.value = String(maxCtx);
+    if (ctxVal) ctxVal.textContent = ctxSlider.value;
+    ctxSlider.title = info.contextLength ? `Model maximum: ${info.contextLength} tokens` : '';
+  }
+}
+
+/** Clears the chat UI (keeps the typing indicator). */
+function clearChatUI() {
+  pendingBuffer = '';
+  Array.from(output.children).forEach((child) => {
+    if (child !== typingIndicator) child.remove();
+  });
+}
+
+/** Loads and renders the persisted conversation for a persona. Returns message count. */
+async function loadChatHistory(personaName) {
+  const res = await window.ltm.getChatHistory(personaName);
+  const messages = res?.messages || [];
+  for (const m of messages) {
+    if (m.role === 'user') {
+      appendUserMessage(m.content, m.images?.[0] || null);
+    } else if (m.role === 'assistant') {
+      renderAssistantMessage(m.content);
+    }
+  }
+  return messages.length;
 }
 
 /**
@@ -350,6 +490,9 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   await updateAvatar(getCurrentPersonaName());
 
+  const restoredCount = await loadChatHistory(getCurrentPersonaName());
+  if (restoredCount > 0) appendSystemMessage(`Restored previous conversation (${restoredCount} messages).`);
+
   const toggleAvatarBtn = document.getElementById('toggle-avatar-btn');
   const avatarWrapper = document.getElementById('avatar-wrapper');
   if (toggleAvatarBtn && avatarWrapper) {
@@ -390,14 +533,14 @@ window.addEventListener('DOMContentLoaded', async () => {
       console.log('[Renderer] Auto-loaded model + persona');
       appendSystemMessage('System loaded and ready.');
     }
-    checkVisionCapability(modelSelect.value);
+    await checkVisionCapability(modelSelect.value);
   } else {
     modelPath = await window.ltm.getDefaultModelPath();
     if (modelPath) {
-      modelStatusEl.textContent = 'Model: not loaded (no .gguf in /models)';
-      console.log('[Renderer] No models in /models, using default path fallback', { modelPath });
-    } else {
       modelStatusEl.textContent = 'Model: not loaded';
+    } else {
+      modelStatusEl.textContent = 'Model: none found (is Ollama running?)';
+      appendSystemMessage('No Ollama models found. Start Ollama and install a model, then restart.');
     }
     updateStatusBar(getCurrentPersonaName(), 'None');
     modelSelect.disabled = true;
@@ -410,7 +553,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     const prevPath = modelPath;
     appendSystemMessage('Switching neural pathways... please standby.');
     localStorage.setItem('lastModel', newPath);
-    checkVisionCapability(newPath);
+    await checkVisionCapability(newPath);
 
     const init = await initRagSession();
     if (!init.success) {
@@ -433,13 +576,12 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     isInitialLoading = true;
 
-    // Clear short-term memory to prevent bleed between personas
-    chatHistory = [];
-    pendingBuffer = '';
-    Array.from(output.children).forEach((child) => {
-      if (child !== typingIndicator) child.remove();
-    });
-    appendSystemMessage('Persona switched. Ready for a fresh conversation.');
+    // Each persona has its own conversation; show this persona's, not the previous one's.
+    clearChatUI();
+    const restored = await loadChatHistory(personaName);
+    appendSystemMessage(restored > 0
+      ? `Persona switched. Restored conversation (${restored} messages).`
+      : 'Persona switched. Ready for a fresh conversation.');
 
     try {
       const settings = await window.ltm.getPersonaSettings(personaName);
@@ -461,7 +603,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     } finally {
       isInitialLoading = false;
     }
-    checkVisionCapability(modelSelect.value);
+    await checkVisionCapability(modelSelect.value);
   });
 
   const isolateChk = document.getElementById('isolate-memory-chk');
@@ -491,6 +633,21 @@ window.addEventListener('DOMContentLoaded', async () => {
     contextSlider.addEventListener('change', () => {
       if (isInitialLoading) return;
       window.ltm.savePersonaSettings(getCurrentPersonaName(), modelSelect.value, isolateChk?.checked ?? false, parseInt(contextSlider.value, 10), thinkingChk?.checked ?? false);
+    });
+  }
+
+  // New chat: clear this persona's conversation (long-term memory is kept)
+  const newChatBtn = document.getElementById('btn-new-chat');
+  if (newChatBtn) {
+    newChatBtn.addEventListener('click', async () => {
+      const personaName = getCurrentPersonaName();
+      const res = await window.ltm.clearChatHistory(personaName);
+      if (res?.success) {
+        clearChatUI();
+        appendSystemMessage('New conversation started. Long-term memories are kept.');
+      } else if (res?.error) {
+        appendLine(`Error: ${res.error}`, 'system');
+      }
     });
   }
 
@@ -609,8 +766,6 @@ async function onChat() {
     appendLine(`Error: ${msg}`, 'assistant');
     if (typingIndicator) typingIndicator.style.display = 'none';
     setStatus('Idle');
-    const last = chatHistory[chatHistory.length - 1];
-    if (last?.role === 'user' && last?.content === prompt) chatHistory.pop();
     btnChat.classList.remove('btn-processing');
     btnChat.textContent = 'SEND';
     btnChat.disabled = false;
@@ -618,11 +773,8 @@ async function onChat() {
   }
 
   if (!modelPath) {
-    modelPath = window.prompt('Enter path to your .gguf model file:', '') || await window.ltm.getDefaultModelPath();
-    if (!modelPath) {
-      showError('No model path configured');
-      return;
-    }
+    showError('No model selected. Make sure Ollama is running and has at least one model installed.');
+    return;
   }
 
   try {
@@ -640,15 +792,10 @@ async function onChat() {
     const currentPersona = personaSelect?.options[personaSelect.selectedIndex]?.text || 'Global';
     const isIsolated = document.getElementById('isolate-memory-chk')?.checked ?? false;
 
-    const userMsg = currentBase64Image
-      ? { role: 'user', content: prompt, images: [currentBase64Image] }
-      : { role: 'user', content: prompt };
-    chatHistory.push(userMsg);
-
+    // Conversation history is loaded and saved by the main process.
     const payload = {
       text: prompt,
       image: currentBase64Image,
-      chatHistory: [...chatHistory],
       persona: currentPersona,
       isolate: isIsolated,
       contextLength: parseInt(document.getElementById('context-slider')?.value || 8192, 10),
