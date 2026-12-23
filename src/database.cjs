@@ -65,6 +65,19 @@ function initDatabase(dbPath) {
             }
           });
 
+          // Short-term memory: the running conversation per persona, so it survives restarts.
+          db.run(`
+            CREATE TABLE IF NOT EXISTS chat_messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              persona TEXT NOT NULL,
+              role TEXT NOT NULL,
+              content TEXT NOT NULL,
+              images TEXT,
+              created_at INTEGER DEFAULT (strftime('%s', 'now'))
+            )
+          `);
+          db.run('CREATE INDEX IF NOT EXISTS idx_chat_messages_persona ON chat_messages (persona, id)');
+
           db.run(`
             CREATE VIRTUAL TABLE IF NOT EXISTS vec_brainstorms USING vec0(
               brainstorm_id INTEGER PRIMARY KEY,
@@ -135,18 +148,28 @@ async function retrieveSimilar(query, limit = 5, options = {}) {
       const vecJson = JSON.stringify(Array.from(queryEmbedding));
       console.log('[DB] retrieveSimilar: query embedding computed', { dim: queryEmbedding?.length });
 
-      const k = isolate ? Math.max(limit, 15) : limit;
+      // Filter by persona BEFORE ranking. A vec0 KNN query (MATCH + k) picks the k nearest rows
+      // first and the JOIN's WHERE runs afterwards, so an isolated persona could get few or no
+      // results when other personas' memories are closer. A filtered exact scan avoids that and
+      // is fast at personal-chat scale.
+      //   isolated persona  -> its own memories + shared Global ones
+      //   shared persona    -> Global memories only (never another persona's isolated memories)
       const sql = isolate
-        ? `SELECT v.brainstorm_id as id, b.text, b.project_tags, b.created_at, v.distance
-           FROM vec_brainstorms v
-           JOIN brainstorms b ON b.id = v.brainstorm_id
-           WHERE v.embedding MATCH ? AND k = ?
-             AND (b.persona = ? OR b.persona = 'Global')`
-        : `SELECT v.brainstorm_id as id, b.text, b.project_tags, b.created_at, v.distance
-           FROM vec_brainstorms v
-           JOIN brainstorms b ON b.id = v.brainstorm_id
-           WHERE v.embedding MATCH ? AND k = ?`;
-      const params = isolate ? [vecJson, k, persona || 'Global'] : [vecJson, k];
+        ? `SELECT b.id, b.text, b.project_tags, b.created_at,
+                  vec_distance_cosine(v.embedding, ?) AS distance
+           FROM brainstorms b
+           JOIN vec_brainstorms v ON v.brainstorm_id = b.id
+           WHERE b.persona = ? OR b.persona = 'Global'
+           ORDER BY distance ASC
+           LIMIT ?`
+        : `SELECT b.id, b.text, b.project_tags, b.created_at,
+                  vec_distance_cosine(v.embedding, ?) AS distance
+           FROM brainstorms b
+           JOIN vec_brainstorms v ON v.brainstorm_id = b.id
+           WHERE b.persona = 'Global'
+           ORDER BY distance ASC
+           LIMIT ?`;
+      const params = isolate ? [vecJson, persona || 'Global', limit] : [vecJson, limit];
 
       db.all(sql, params,
         (err, rows) => {
@@ -154,7 +177,7 @@ async function retrieveSimilar(query, limit = 5, options = {}) {
             console.error('Error in retrieveSimilar:', err);
             return reject(err);
           }
-          const results = (rows || []).slice(0, limit);
+          const results = rows || [];
           const relevantRows = results.filter(row => row.distance < 0.75);
           console.log('[DB] retrieveSimilar: retrieved rows', results.map(r => ({
             id: r.id,
@@ -201,6 +224,55 @@ function getPersonaSettings(name) {
   });
 }
 
+function saveChatMessage(persona, role, content, images = null) {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database not initialized'));
+    const imagesJson = Array.isArray(images) && images.length ? JSON.stringify(images) : null;
+    db.run(
+      'INSERT INTO chat_messages (persona, role, content, images) VALUES (?, ?, ?, ?)',
+      [persona || 'Global', role, content ?? '', imagesJson],
+      function (err) {
+        if (err) return reject(err);
+        resolve(this.lastID);
+      }
+    );
+  });
+}
+
+// Returns the most recent `limit` messages for a persona, oldest first.
+function getChatHistory(persona, limit = 200) {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database not initialized'));
+    db.all(
+      `SELECT role, content, images FROM (
+         SELECT id, role, content, images FROM chat_messages
+         WHERE persona = ? ORDER BY id DESC LIMIT ?
+       ) ORDER BY id ASC`,
+      [persona || 'Global', limit],
+      (err, rows) => {
+        if (err) return reject(err);
+        resolve((rows || []).map((r) => {
+          const msg = { role: r.role, content: r.content };
+          if (r.images) {
+            try { msg.images = JSON.parse(r.images); } catch { /* ignore bad row */ }
+          }
+          return msg;
+        }));
+      }
+    );
+  });
+}
+
+function clearChatHistory(persona) {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database not initialized'));
+    db.run('DELETE FROM chat_messages WHERE persona = ?', [persona || 'Global'], (err) => {
+      if (err) return reject(err);
+      resolve();
+    });
+  });
+}
+
 function clearMemory() {
   return new Promise((resolve, reject) => {
     if (!db) {
@@ -232,7 +304,7 @@ function cleanOrphanedPersonas(validPersonaNames) {
     validSet.add('Global');
 
     db.all(
-      "SELECT DISTINCT persona FROM brainstorms WHERE persona IS NOT NULL AND persona != '' UNION SELECT name FROM persona_settings WHERE name IS NOT NULL AND name != ''",
+      "SELECT DISTINCT persona FROM brainstorms WHERE persona IS NOT NULL AND persona != '' UNION SELECT name FROM persona_settings WHERE name IS NOT NULL AND name != '' UNION SELECT DISTINCT persona FROM chat_messages WHERE persona IS NOT NULL AND persona != ''",
       [],
       (err, rows) => {
         if (err) return reject(err);
@@ -261,7 +333,10 @@ function cleanOrphanedPersonas(validPersonaNames) {
                 if (bErr) console.warn('[DB] cleanOrphanedPersonas brainstorms delete:', bErr.message);
                 db.run('DELETE FROM persona_settings WHERE name = ?', [persona], (pErr) => {
                   if (pErr) console.warn('[DB] cleanOrphanedPersonas persona_settings delete:', pErr.message);
-                  checkDone();
+                  db.run('DELETE FROM chat_messages WHERE persona = ?', [persona], (cErr) => {
+                    if (cErr) console.warn('[DB] cleanOrphanedPersonas chat_messages delete:', cErr.message);
+                    checkDone();
+                  });
                 });
               });
             });
@@ -272,4 +347,4 @@ function cleanOrphanedPersonas(validPersonaNames) {
   });
 }
 
-module.exports = { getDb, initDatabase, ingestBrainstorm, retrieveSimilar, clearMemory, savePersonaSettings, getPersonaSettings, cleanOrphanedPersonas };
+module.exports = { getDb, initDatabase, ingestBrainstorm, retrieveSimilar, clearMemory, savePersonaSettings, getPersonaSettings, cleanOrphanedPersonas, saveChatMessage, getChatHistory, clearChatHistory };

@@ -2,8 +2,38 @@ const { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog } = require('electro
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
-const { initDatabase, ingestBrainstorm, retrieveSimilar, clearMemory, savePersonaSettings, getPersonaSettings, cleanOrphanedPersonas } = require('./src/database.cjs');
-const { createRagSession, streamRagResponse } = require('./src/llm.cjs');
+const { initDatabase, ingestBrainstorm, retrieveSimilar, clearMemory, savePersonaSettings, getPersonaSettings, cleanOrphanedPersonas, getChatHistory, clearChatHistory } = require('./src/database.cjs');
+const { createRagSession, streamRagResponse, getModelInfo } = require('./src/llm.cjs');
+
+// Personas live next to the code in development. A packaged build's app folder is a
+// read-only archive, so there they live in userData (seeded from the bundled set once).
+function getPersonasDir() {
+  return app.isPackaged
+    ? path.join(app.getPath('userData'), 'personas')
+    : path.join(__dirname, 'personas');
+}
+
+function ensurePersonasDir() {
+  const personasDir = getPersonasDir();
+  if (!fs.existsSync(personasDir)) {
+    fs.mkdirSync(personasDir, { recursive: true });
+    const bundledDir = path.join(__dirname, 'personas');
+    if (app.isPackaged && fs.existsSync(bundledDir)) {
+      for (const f of fs.readdirSync(bundledDir)) {
+        if (/\.(txt|png)$/i.test(f)) fs.copyFileSync(path.join(bundledDir, f), path.join(personasDir, f));
+      }
+      console.log('[Main] Seeded personas into', personasDir);
+    }
+  }
+  return personasDir;
+}
+
+function listPersonaNames(personasDir) {
+  if (!fs.existsSync(personasDir)) return [];
+  return fs.readdirSync(personasDir, { withFileTypes: true })
+    .filter((f) => !f.isDirectory() && f.name.endsWith('.txt'))
+    .map((f) => f.name.replace(/\.txt$/, ''));
+}
 
 let mainWindow = null;
 let vramIntervalId = null;
@@ -104,8 +134,7 @@ CRITICAL: Never prefix your response with your name, "Assistant:", or "Insight:"
 
 app.whenReady().then(async () => {
   console.log('[Main] App ready');
-  const personasDir = path.join(__dirname, 'personas');
-  if (!fs.existsSync(personasDir)) fs.mkdirSync(personasDir, { recursive: true });
+  const personasDir = ensurePersonasDir();
   const analyticalPath = path.join(personasDir, 'Analytical.txt');
   if (!fs.existsSync(analyticalPath)) {
     fs.writeFileSync(analyticalPath, DEFAULT_ANALYTICAL_CONTENT.trim(), 'utf-8');
@@ -115,10 +144,7 @@ app.whenReady().then(async () => {
   console.log('[Main] Initializing database', { dbPath });
   await initDatabase(dbPath);
 
-  const validPersonaNames = fs.readdirSync(personasDir, { withFileTypes: true })
-    .filter((f) => !f.isDirectory() && f.name.endsWith('.txt'))
-    .map((f) => f.name.replace('.txt', ''));
-  await cleanOrphanedPersonas(validPersonaNames);
+  await cleanOrphanedPersonas(listPersonaNames(personasDir));
 
   console.log('[Main] Database initialized, creating window');
   createWindow();
@@ -138,14 +164,20 @@ ipcMain.handle('brainstorm:get-app-version', () => {
   return version;
 });
 
-// IPC: Get default model name (Ollama)
+// IPC: Get default model name (Ollama). No hardcoded fallback: the app only uses models
+// that Ollama reports as installed.
 ipcMain.handle('brainstorm:get-default-model-path', () => {
-  return 'llama3.2';
+  return null;
+});
+
+// IPC: Model capabilities (vision, thinking, tools) and trained context length
+ipcMain.handle('brainstorm:get-model-info', async (_, model) => {
+  return getModelInfo(model);
 });
 
 // IPC: Get list of .txt persona files from local personas directory
 ipcMain.handle('brainstorm:get-personas', () => {
-  const personasDir = path.join(__dirname, 'personas');
+  const personasDir = getPersonasDir();
   try {
     const files = fs.readdirSync(personasDir, { withFileTypes: true });
     return files
@@ -159,26 +191,43 @@ ipcMain.handle('brainstorm:get-personas', () => {
 
 ipcMain.handle('brainstorm:get-persona-avatar', (_, personaName) => {
   if (typeof personaName !== 'string' || !personaName.trim()) return null;
-  const personasDir = path.join(__dirname, 'personas');
+  const personasDir = getPersonasDir();
   const filePath = path.join(personasDir, `${personaName}.png`);
+  if (path.dirname(path.resolve(filePath)) !== path.resolve(personasDir)) return null;
   if (!fs.existsSync(filePath)) return null;
   const b64 = fs.readFileSync(filePath, 'base64');
   return `data:image/png;base64,${b64}`;
 });
 
-// Strip ChatML/Llama tags from persona text; return raw prose only
+// Strip chat-template tokens (Llama 3, ChatML) from persona text; return raw prose only.
+// Adonis exports a full Llama 3 prompt (system turn + "{{user_input}}" user turn), so when a
+// system turn is present keep only its contents and drop the template's other turns.
 function stripPersonaTags(raw) {
   if (typeof raw !== 'string') return '';
-  return raw
-    .replace(/<\|im_start\|>[\w]*\n?/g, '')
-    .replace(/<\|im_end\|>\n?/g, '')
+  let text = raw.replace(/\r\n/g, '\n');
+
+  const llamaSystem = text.match(/<\|start_header_id\|>\s*system\s*<\|end_header_id\|>([\s\S]*?)(?:<\|eot_id\|>|$)/);
+  const chatmlSystem = text.match(/<\|im_start\|>\s*system\s*\n([\s\S]*?)(?:<\|im_end\|>|$)/);
+  if (llamaSystem) text = llamaSystem[1];
+  else if (chatmlSystem) text = chatmlSystem[1];
+
+  return text
+    .replace(/<\|start_header_id\|>\s*\w*\s*<\|end_header_id\|>/g, '')
+    .replace(/<\|im_start\|>\s*\w*\n?/g, '')
+    .replace(/<\|[a-z_]+\|>/gi, '')
+    .replace(/\{\{\s*user_input\s*\}\}/gi, '')
     .replace(/\[Llama\]\s*/gi, '')
-    .replace(/\s{2,}/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
 // IPC: Read persona file contents (prose only, tags stripped)
 ipcMain.handle('brainstorm:read-persona', (_, filePath) => {
+  const personasDir = path.resolve(getPersonasDir());
+  if (typeof filePath !== 'string' || path.dirname(path.resolve(filePath)) !== personasDir) {
+    throw new Error('Persona file must be inside the personas folder');
+  }
   const raw = fs.readFileSync(filePath, 'utf-8');
   return stripPersonaTags(raw);
 });
@@ -197,7 +246,7 @@ ipcMain.handle('brainstorm:save-persona-settings', async (_, { name, model, isol
 // IPC: Get persona settings (returns default if none saved)
 ipcMain.handle('brainstorm:get-persona-settings', async (_, { name }) => {
   const row = await getPersonaSettings(name);
-  return row || { model: 'qwen2.5-vl:latest', isolate: 1, context_length: 8192, thinking: 0 };
+  return row || { model: null, isolate: 1, context_length: 8192, thinking: 0 };
 });
 
 // IPC: Get list of models from Ollama API
@@ -235,7 +284,7 @@ ipcMain.handle('brainstorm:clear', async (event) => {
     cancelId: 0,
     title: 'Confirm Memory Wipe',
     message: 'Are you sure you want to clear the Long-Term Memory?',
-    detail: 'This will permanently delete all stored memories for this persona (or global context). This cannot be undone.'
+    detail: 'This will permanently delete ALL stored long-term memories for every persona, including shared (Global) memories. This cannot be undone.'
   });
   if (response !== 1) {
     return { success: false };
@@ -253,13 +302,7 @@ ipcMain.handle('brainstorm:clear', async (event) => {
 // IPC: Cleanup orphaned data (personas that no longer exist in /personas folder)
 ipcMain.handle('brainstorm:cleanup-orphaned-data', async () => {
   try {
-    const personasDir = path.join(__dirname, 'personas');
-    const validPersonaNames = fs.existsSync(personasDir)
-      ? fs.readdirSync(personasDir, { withFileTypes: true })
-          .filter((f) => !f.isDirectory() && f.name.endsWith('.txt'))
-          .map((f) => f.name.replace('.txt', ''))
-      : [];
-    await cleanOrphanedPersonas(validPersonaNames);
+    await cleanOrphanedPersonas(listPersonaNames(getPersonasDir()));
     console.log('[Main] brainstorm:cleanup-orphaned-data success');
     return { success: true };
   } catch (err) {
@@ -300,8 +343,8 @@ ipcMain.handle('brainstorm:rag-chat', async (_, { modelPath, systemPrompt }) => 
 });
 
 // IPC: Stream RAG response (retrieve + LLM stream)
-ipcMain.handle('brainstorm:stream-rag', async (event, { prompt, image, chatHistory, persona, isolate, contextLength, thinkingMode }) => {
-  console.log('[Main] brainstorm:stream-rag received', { promptLength: prompt?.length, hasImage: !!image, chatHistoryLen: chatHistory?.length, persona, isolate, contextLength, thinkingMode });
+ipcMain.handle('brainstorm:stream-rag', async (event, { prompt, image, persona, isolate, contextLength, thinkingMode }) => {
+  console.log('[Main] brainstorm:stream-rag received', { promptLength: prompt?.length, hasImage: !!image, persona, isolate, contextLength, thinkingMode });
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win) {
     console.error('[Main] brainstorm:stream-rag: no window');
@@ -309,7 +352,7 @@ ipcMain.handle('brainstorm:stream-rag', async (event, { prompt, image, chatHisto
   }
 
   try {
-    const promptPayload = { text: prompt, image: image ?? null, chatHistory: chatHistory ?? [], persona: persona ?? 'Global', isolate: isolate ?? false, contextLength: contextLength ?? 8192, thinkingMode: thinkingMode ?? false };
+    const promptPayload = { text: prompt, image: image ?? null, persona: persona ?? 'Global', isolate: isolate ?? false, contextLength: contextLength ?? 8192, thinkingMode: thinkingMode ?? false };
     const finalText = await streamRagResponse('default', promptPayload, (chunk) => {
       win.webContents.send('brainstorm:stream-chunk', { chunk });
     });
@@ -319,6 +362,37 @@ ipcMain.handle('brainstorm:stream-rag', async (event, { prompt, image, chatHisto
   } catch (err) {
     console.error('Error in brainstorm:stream-rag:', err);
     win.webContents.send('brainstorm:stream-error', { error: err.message });
+    return { success: false, error: err.message };
+  }
+});
+
+// IPC: Short-term memory (persisted conversation) for a persona
+ipcMain.handle('brainstorm:get-chat-history', async (_, { persona }) => {
+  try {
+    return { success: true, messages: await getChatHistory(persona ?? 'Global', 200) };
+  } catch (err) {
+    console.error('[Main] brainstorm:get-chat-history:', err);
+    return { success: false, error: err.message, messages: [] };
+  }
+});
+
+ipcMain.handle('brainstorm:clear-chat-history', async (event, { persona }) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'question',
+    buttons: ['Cancel', 'Start New Chat'],
+    defaultId: 1,
+    cancelId: 0,
+    title: 'New Conversation',
+    message: `Start a new conversation with ${persona ?? 'this persona'}?`,
+    detail: 'The current conversation will be cleared. Long-term memories are kept.'
+  });
+  if (response !== 1) return { success: false, cancelled: true };
+  try {
+    await clearChatHistory(persona ?? 'Global');
+    return { success: true };
+  } catch (err) {
+    console.error('[Main] brainstorm:clear-chat-history:', err);
     return { success: false, error: err.message };
   }
 });

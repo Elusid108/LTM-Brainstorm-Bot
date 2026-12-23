@@ -5,6 +5,9 @@ contextBridge.exposeInMainWorld('ltm', {
   getDefaultModelPath: () =>
     ipcRenderer.invoke('brainstorm:get-default-model-path'),
   getModels: () => ipcRenderer.invoke('brainstorm:get-models'),
+  getModelInfo: (model) => ipcRenderer.invoke('brainstorm:get-model-info', model),
+  getChatHistory: (persona) => ipcRenderer.invoke('brainstorm:get-chat-history', { persona }),
+  clearChatHistory: (persona) => ipcRenderer.invoke('brainstorm:clear-chat-history', { persona }),
   getPersonas: () => ipcRenderer.invoke('brainstorm:get-personas'),
   getPersonaAvatar: (name) => ipcRenderer.invoke('brainstorm:get-persona-avatar', name),
   readPersona: (filePath) => ipcRenderer.invoke('brainstorm:read-persona', filePath),
@@ -13,11 +16,11 @@ contextBridge.exposeInMainWorld('ltm', {
   getPersonaSettings: (name) =>
     ipcRenderer.invoke('brainstorm:get-persona-settings', { name }),
 
-  ingest: (text, projectTags = []) =>
-    ipcRenderer.invoke('brainstorm:ingest', { text, projectTags }),
+  ingest: (text, projectTags = [], persona = 'Global') =>
+    ipcRenderer.invoke('brainstorm:ingest', { text, projectTags, persona }),
 
-  retrieve: (query, limit = 5) =>
-    ipcRenderer.invoke('brainstorm:retrieve', { query, limit }),
+  retrieve: (query, limit = 5, persona = 'Global', isolate = false) =>
+    ipcRenderer.invoke('brainstorm:retrieve', { query, limit, persona, isolate }),
 
   clearMemory: () => ipcRenderer.invoke('brainstorm:clear'),
   cleanupOrphanedData: () => ipcRenderer.invoke('brainstorm:cleanup-orphaned-data'),
@@ -31,7 +34,6 @@ contextBridge.exposeInMainWorld('ltm', {
     ipcRenderer.invoke('brainstorm:stream-rag', {
       prompt: payload?.text ?? '',
       image: payload?.image ?? null,
-      chatHistory: payload?.chatHistory ?? [],
       persona: payload?.persona ?? 'Global',
       isolate: payload?.isolate ?? false,
       contextLength: payload?.contextLength ?? 8192,
